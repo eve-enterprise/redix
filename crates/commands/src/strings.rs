@@ -38,9 +38,9 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
     let tb = s.time_bounds();
     let (now, latest) = tb.map_or((t, t), |b| (b.earliest_ms, b.latest_ms));
     let bounded = tb.is_some();
-    let old = s.get(k);
-    let ttl = old.as_ref().and_then(|x| x.deadline);
-    let exists = old.is_some();
+    let view = s.view(k);
+    let ttl = view.and_then(|x| x.deadline);
+    let exists = view.is_some();
     let syntax = || R::err(SYNTAX);
     match name {
         "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" => {
@@ -70,7 +70,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             }));
         }
         "PERSIST" => {
-            if let Some(mut v) = old
+            if let Some(mut v) = s.get(k)
                 && v.deadline.take().is_some()
             {
                 s.put(k, Some(v));
@@ -90,7 +90,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 Some(b"LT") => ttl.is_none_or(|x| d < x),
                 _ => return Err(syntax()),
             };
-            if condition && let Some(mut v) = old {
+            if condition && let Some(mut v) = s.get(k) {
                 if relative && raw_ttl <= 0 {
                     s.put(k, None);
                     return Ok(R::Int(1));
@@ -152,7 +152,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 }
             }
             let previous = if get {
-                match old {
+                match s.get(k) {
                     None => R::Null,
                     Some(Entry {
                         data: Data::String(v),
@@ -186,7 +186,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         if !delta.is_finite() {
             return Err(R::err("ERR value is not a finite float"));
         }
-        let b = value_string(old.clone())?;
+        let b = value_string(s.get(k))?;
         let n = if exists {
             let x = float(&b).map_err(|_| R::err("ERR value is not a valid float"))?;
             if !x.is_finite() {
@@ -255,10 +255,16 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             _ => return Err(syntax()),
         };
         let end = a.get(3).map(|x| num(x)).transpose()?;
-        let b = value_string(old)?;
-        if !exists {
-            return Ok(R::Int(if bit == 0 { 0 } else { -1 }));
-        }
+        // Read through the borrowed view: BITPOS never writes, so cloning the
+        // whole value here only costs an allocation and a copy.
+        let b = match s.view(k) {
+            None => return Ok(R::Int(if bit == 0 { 0 } else { -1 })),
+            Some(Entry {
+                data: Data::String(v),
+                ..
+            }) => v.as_slice(),
+            Some(_) => return Err(R::err(WRONG)),
+        };
         // Like Redis: start and end are inclusive, counted in bits in BIT mode.
         let len = b.len() as i64 * if bits_mode { 8 } else { 1 };
         let index = |i: i64| if i < 0 { (len + i).max(0) } else { i };
@@ -283,7 +289,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
     if name == "BITFIELD" || name == "BITFIELD_RO" {
         return bitfield(name == "BITFIELD_RO", a, s);
     }
-    let mut b = value_string(old)?;
+    let mut b = value_string(s.get(k))?;
     let reply = match name {
         "GETDEL" => {
             if !exists {
