@@ -272,7 +272,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         } else {
             (first * 8, last * 8 + 7)
         };
-        let found = (first..=last).find(|&i| (b[(i / 8) as usize] >> (7 - i % 8)) & 1 == bit as u8);
+        let found = bitpos_scan(&b[..], first, last, bit as u8);
         return Ok(R::Int(match found {
             Some(i) => i,
             // Without an end, the string counts as padded with 0 bits on the right.
@@ -571,4 +571,69 @@ fn normalize(raw: i128, min: i128, max: i128, overflow: i8) -> Option<i128> {
     } else {
         Some(raw)
     }
+}
+
+/// First bit equal to `bit` inside one byte, limited to bits `lo..=hi`
+/// (MSB first, 0 is the most significant bit).
+fn bitpos_byte(byte: u8, base: i64, lo: u8, hi: u8, bit: u8) -> Option<i64> {
+    let mask = (0xFFu8 >> lo) & (0xFFu8 << (7 - hi));
+    let target = if bit == 1 { byte & mask } else { !byte & mask };
+    (target != 0).then(|| base + target.leading_zeros() as i64)
+}
+
+/// First bit equal to `bit` in the inclusive bit range `first..=last`, in
+/// MSB-first order. Both bounds are already clamped to the string. The head and
+/// tail bytes are masked, whole 64-bit words that hold only the opposite bit are
+/// skipped, and `leading_zeros` on the first candidate word (or its complement)
+/// gives the exact offset inside it.
+fn bitpos_scan(b: &[u8], first: i64, last: i64, bit: u8) -> Option<i64> {
+    let skip = if bit == 1 { 0u64 } else { u64::MAX };
+    let first_byte = (first >> 3) as usize;
+    let last_byte = (last >> 3) as usize;
+    if first_byte == last_byte {
+        return bitpos_byte(
+            b[first_byte],
+            (first_byte as i64) << 3,
+            (first & 7) as u8,
+            (last & 7) as u8,
+            bit,
+        );
+    }
+    if let Some(pos) = bitpos_byte(
+        b[first_byte],
+        (first_byte as i64) << 3,
+        (first & 7) as u8,
+        7,
+        bit,
+    ) {
+        return Some(pos);
+    }
+    let mut i = first_byte + 1;
+    while i + 8 <= last_byte {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&b[i..i + 8]);
+        let word = u64::from_be_bytes(word);
+        if word != skip {
+            let offset = if bit == 1 {
+                word.leading_zeros()
+            } else {
+                (!word).leading_zeros()
+            };
+            return Some(((i as i64) << 3) + offset as i64);
+        }
+        i += 8;
+    }
+    while i < last_byte {
+        if let Some(pos) = bitpos_byte(b[i], (i as i64) << 3, 0, 7, bit) {
+            return Some(pos);
+        }
+        i += 1;
+    }
+    bitpos_byte(
+        b[last_byte],
+        (last_byte as i64) << 3,
+        0,
+        (last & 7) as u8,
+        bit,
+    )
 }
